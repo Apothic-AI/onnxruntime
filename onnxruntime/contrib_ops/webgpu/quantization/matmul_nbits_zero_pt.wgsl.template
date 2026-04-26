@@ -21,6 +21,9 @@
 #elif n_bits == 2
   const default_zero_point = 2;
   const bit_mask = 0x3u;
+#elif n_bits == 1
+  const default_zero_point = 0;
+  const bit_mask = 0x1u;
 #endif
 
 #if has_zero_points

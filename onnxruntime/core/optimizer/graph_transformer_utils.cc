@@ -257,6 +257,25 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       transformers.emplace_back(std::make_unique<ConstantSharing>(no_limit_empty_ep_list, excluded_initializers));
       transformers.emplace_back(std::make_unique<CommonSubexpressionElimination>());
 
+#if !defined(DISABLE_CONTRIB_OPS)
+      {
+        const bool enable_q1_matmulnbits_fusion =
+            session_options.config_options.GetConfigOrDefault(
+                kOrtSessionOptionsEnableQ1MatMulNBitsFusion, "0") == "1";
+        if (enable_q1_matmulnbits_fusion) {
+          transformers.emplace_back(std::make_unique<DQMatMulNBitsFusion>(
+              /*accuracy_level*/ 4,
+              no_limit_empty_ep_list,
+              /*enable_q1_unpack_fusion*/ true,
+              /*enable_dq_fusions*/ false));
+        }
+      }
+#else
+      ORT_ENFORCE(session_options.config_options.GetConfigOrDefault(
+                      kOrtSessionOptionsEnableQ1MatMulNBitsFusion, "0") != "1",
+                  "Q1 MatMulNBits fusion requires contrib ops but DISABLE_CONTRIB_OPS is defined");
+#endif
+
       const bool disable_qdq_constant_folding =
           session_options.config_options.GetConfigOrDefault(
               kOrtSessionOptionsDisableQDQConstantFolding, "0") == "1";

@@ -7,6 +7,7 @@
 #include "core/common/float16.h"
 #include "core/framework/int4.h"
 #include "core/graph/node_attr_utils.h"
+#include "core/optimizer/dq_matmulnbits_fusion.h"
 #include "core/optimizer/qdq_transformer/selectors_actions/qdq_selectors.h"
 #include "core/optimizer/qdq_transformer/selectors_actions/qdq_selector_action_transformer.h"
 #include "core/optimizer/qdq_transformer/selectors_actions/shared/utils.h"
@@ -1292,6 +1293,116 @@ TEST(QDQTransformerTests, DQGemmNotConvertedToMatMulNBits_Alpha) {
                     TransformerLevel::Level2,
                     21 /*opset_version*/,
                     1e-5, 2e-5);
+}
+
+TEST(QDQTransformerTests, BonsaiQ1UnpackConvertedToMatMulNBits1) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    constexpr int64_t K = 32;
+    constexpr int64_t N = 4;
+    constexpr int64_t block_size = 32;
+    constexpr int64_t blocks_per_col = 1;
+    constexpr int64_t q1_blob_size = block_size / 8;
+    constexpr int64_t q2_blob_size = block_size / 4;
+
+    auto* input_arg = builder.MakeInput<float>({1, K}, -1.0f, 1.0f);
+    auto* output_arg = builder.MakeOutput();
+
+    std::vector<uint8_t> q1_weights(static_cast<size_t>(N * blocks_per_col * q1_blob_size), 0xAA);
+    auto* q1_weight_arg = builder.MakeInitializer<uint8_t>({N, blocks_per_col, q1_blob_size}, q1_weights);
+
+    NodeAttributes cast_attrs;
+    utils::SetNodeAttribute(utils::MakeAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_INT32)),
+                            cast_attrs);
+    auto* cast_output = builder.MakeIntermediate();
+    builder.AddNode("Cast", {q1_weight_arg}, {cast_output}, "", &cast_attrs);
+
+    std::vector<uint8_t> q1_to_q2_lut(256 * 2);
+    for (uint32_t src = 0; src < 256; ++src) {
+      uint8_t lo = 0;
+      uint8_t hi = 0;
+      for (uint32_t bit = 0; bit < 8; ++bit) {
+        const uint8_t q2_value = ((src >> bit) & 1u) ? 3 : 1;
+        if (bit < 4) {
+          lo = static_cast<uint8_t>(lo | (q2_value << (bit * 2)));
+        } else {
+          hi = static_cast<uint8_t>(hi | (q2_value << ((bit - 4) * 2)));
+        }
+      }
+      q1_to_q2_lut[src * 2] = lo;
+      q1_to_q2_lut[src * 2 + 1] = hi;
+    }
+
+    auto* lut_arg = builder.MakeInitializer<uint8_t>({256, 2}, q1_to_q2_lut);
+    auto* gather_output = builder.MakeIntermediate();
+    builder.AddNode("Gather", {lut_arg, cast_output}, {gather_output});
+
+    auto* reshape_shape_arg = builder.MakeInitializer<int64_t>({3}, std::vector<int64_t>{N, blocks_per_col, q2_blob_size});
+    auto* reshape_output = builder.MakeIntermediate();
+    builder.AddNode("Reshape", {gather_output, reshape_shape_arg}, {reshape_output});
+
+    auto* scales_arg = builder.MakeInitializer<float>({N, blocks_per_col}, std::vector<float>(N * blocks_per_col, 0.5f));
+    auto* zero_points_arg = builder.MakeInitializer<uint8_t>({N, 1}, std::vector<uint8_t>(N, 2));
+
+    NodeAttributes mnb_attrs;
+    utils::SetNodeAttribute(utils::MakeAttribute("K", K), mnb_attrs);
+    utils::SetNodeAttribute(utils::MakeAttribute("N", N), mnb_attrs);
+    utils::SetNodeAttribute(utils::MakeAttribute("bits", static_cast<int64_t>(2)), mnb_attrs);
+    utils::SetNodeAttribute(utils::MakeAttribute("block_size", block_size), mnb_attrs);
+    builder.AddNode("MatMulNBits", {input_arg, reshape_output, scales_arg, zero_points_arg}, {output_arg},
+                    kMSDomain, &mnb_attrs);
+  };
+
+  auto pre_graph_checker = [](Graph& graph) -> Status {
+    auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["Cast"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["Gather"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["Reshape"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["com.microsoft.MatMulNBits"] == 1);
+    return Status::OK();
+  };
+
+  auto post_graph_checker = [](Graph& graph) -> Status {
+    auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["Cast"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["Gather"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["Reshape"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["com.microsoft.MatMulNBits"] == 1);
+
+    const Node* q1_node = nullptr;
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "MatMulNBits" && node.Domain() == kMSDomain) {
+        q1_node = &node;
+        break;
+      }
+    }
+
+    TEST_RETURN_IF_NOT(q1_node != nullptr);
+
+    const auto bits_attr = q1_node->GetAttributes().find("bits");
+    TEST_RETURN_IF_NOT(bits_attr != q1_node->GetAttributes().end());
+    TEST_RETURN_IF_NOT(bits_attr->second.has_i());
+    TEST_RETURN_IF_NOT(bits_attr->second.i() == 1);
+    TEST_RETURN_IF_NOT(q1_node->InputDefs().size() == 3);
+
+    const ONNX_NAMESPACE::TensorProto* q1_weight_tp = nullptr;
+    TEST_RETURN_IF_NOT(graph.GetInitializedTensor(q1_node->InputDefs()[1]->Name(), q1_weight_tp));
+    TEST_RETURN_IF_NOT(q1_weight_tp != nullptr);
+    TEST_RETURN_IF_NOT(q1_weight_tp->dims_size() == 3);
+    TEST_RETURN_IF_NOT(q1_weight_tp->dims(0) == 4);
+    TEST_RETURN_IF_NOT(q1_weight_tp->dims(1) == 1);
+    TEST_RETURN_IF_NOT(q1_weight_tp->dims(2) == 4);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case,
+                                        21 /*opset_version*/,
+                                        DefaultLoggingManager().DefaultLogger(),
+                                        std::make_unique<DQMatMulNBitsFusion>(
+                                            4, InlinedHashSet<std::string_view>{}, true, false),
+                                        TransformerLevel::Level1,
+                                        1 /*steps*/,
+                                        pre_graph_checker,
+                                        post_graph_checker));
 }
 
 #endif  // !defined(DISABLE_CONTRIB_OPS)

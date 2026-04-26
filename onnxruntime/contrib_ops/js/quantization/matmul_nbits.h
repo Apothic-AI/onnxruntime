@@ -17,10 +17,12 @@ class MatMulNBits final : public JsKernel {
                                           accuracy_level_{info.GetAttrOrDefault<int64_t>("accuracy_level", 0)},
                                           nbits_{narrow<size_t>(info.GetAttr<int64_t>("bits"))},
                                           block_size_{narrow<size_t>(info.GetAttr<int64_t>("block_size"))} {
-    ORT_ENFORCE(nbits_ == 4 || nbits_ == 2,
-                "Only 2b and 4b quantization is supported for MatMulNBits op, additional bits support is planned.");
+    ORT_ENFORCE(nbits_ == 4 || nbits_ == 2 || nbits_ == 1,
+                "Only 1b, 2b and 4b quantization is supported for MatMulNBits op, additional bits support is planned.");
     ORT_ENFORCE(block_size_ >= 16 && !(block_size_ & (block_size_ - 1)),
                 "Block size must be a power of 2 and greater than or equal to 16.");
+    ORT_ENFORCE(nbits_ != 1 || block_size_ % 32 == 0,
+                "1b MatMulNBits requires block_size to be a multiple of 32.");
     JSEP_INIT_KERNEL_ATTRIBUTE(MatMulNBits, ({
                                  "k" : $1,
                                  "n" : $2,

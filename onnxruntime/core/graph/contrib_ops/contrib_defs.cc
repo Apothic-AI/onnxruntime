@@ -3547,7 +3547,8 @@ It is a fusion of two operations:
 The weight matrix is a 2D constant matrix with the input feature count and output feature count specified by attributes 'K' and 'N'.
 It is quantized block-wise along the K dimension with a block size specified by the 'block_size' attribute.
 The block size must be a power of 2 and not smaller than 16 (e.g., 16, 32, 64, 128). Each block has its own scale and zero-point.
-The quantization is performed using a bit-width specified by the 'bits' attribute, which can take values from 2 to 8.
+The quantization is performed using a bit-width specified by the 'bits' attribute, which can take values from 1 to 8.
+For 1-bit weights, runtimes may use binary-sign dequantization where bit 0 maps to -scale and bit 1 maps to +scale.
 
 The quantized weights are stored in a bit-packed format along the K dimension, with each block being represented by a blob of uint8.
 For example, for 4 bits, the first 4 bits are stored in the lower 4 bits of a byte, and the second 4 bits are stored in the higher 4 bits of a byte.
@@ -3559,10 +3560,10 @@ For example, for 4 bits, the first 4 bits are stored in the lower 4 bits of a by
       .SetDoc(MatMulNBits_ver1_doc)
       .Attr("K", "Input feature dimension of the weight matrix.", AttributeProto::INT)
       .Attr("N", "Output feature dimension of the weight matrix.", AttributeProto::INT)
-      .Attr("bits", "Bit-width used to quantize the weights (valid range: 2~8)", AttributeProto::INT, static_cast<int64_t>(4))
+      .Attr("bits", "Bit-width used to quantize the weights (valid range: 1~8)", AttributeProto::INT, static_cast<int64_t>(4))
       .Attr("block_size",
             "Size of each quantization block along the K (input feature) dimension. "
-            "Must be a power of two and ≥ 16 (e.g., 16, 32, 64, 128).",
+            "Must be a power of two and >= 16 (e.g., 16, 32, 64, 128).",
             AttributeProto::INT)
       .Attr("accuracy_level",
             "The minimum accuracy level of input A, can be: 0(unset), 1(fp32), 2(fp16), 3(bf16), or 4(int8) "

@@ -157,6 +157,134 @@ struct DirectDQMatch {
   NodeIndex dq_idx;
 };
 
+struct Q1UnpackMatch {
+  NodeIndex matmul_idx;
+  NodeIndex reshape_idx;
+  NodeIndex gather_idx;
+  NodeIndex cast_idx;
+};
+
+std::optional<int64_t> GetIntAttribute(const Node& node, std::string_view name) {
+  const auto* attr = graph_utils::GetNodeAttribute(node, std::string{name});
+  if (!attr || !attr->has_i()) {
+    return std::nullopt;
+  }
+  return attr->i();
+}
+
+std::optional<std::vector<int64_t>> ReadIntInitializer(
+    const Graph& graph,
+    const ONNX_NAMESPACE::TensorProto& tp) {
+  Initializer init{graph, tp, graph.ModelPath()};
+  std::vector<int64_t> values;
+  values.reserve(init.size());
+
+  if (init.data_type() == ONNX_NAMESPACE::TensorProto_DataType_INT64) {
+    const auto* data = init.data<int64_t>();
+    for (size_t i = 0; i < init.size(); ++i) {
+      values.push_back(data[i]);
+    }
+    return values;
+  }
+
+  if (init.data_type() == ONNX_NAMESPACE::TensorProto_DataType_INT32) {
+    const auto* data = init.data<int32_t>();
+    for (size_t i = 0; i < init.size(); ++i) {
+      values.push_back(data[i]);
+    }
+    return values;
+  }
+
+  return std::nullopt;
+}
+
+bool IsExpectedQ1ToQ2Lut(const Graph& graph, const ONNX_NAMESPACE::TensorProto& lut_tp) {
+  if (lut_tp.data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+      lut_tp.dims_size() != 2 ||
+      lut_tp.dims(0) != 256 ||
+      lut_tp.dims(1) != 2) {
+    return false;
+  }
+
+  Initializer lut{graph, lut_tp, graph.ModelPath()};
+  const auto bytes = lut.DataAsByteSpan();
+  if (bytes.size() != 512) {
+    return false;
+  }
+
+  for (uint32_t src = 0; src < 256; ++src) {
+    uint8_t expected_lo = 0;
+    uint8_t expected_hi = 0;
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      const uint8_t q2_value = ((src >> bit) & 1u) ? 3 : 1;
+      if (bit < 4) {
+        expected_lo = static_cast<uint8_t>(expected_lo | (q2_value << (bit * 2)));
+      } else {
+        expected_hi = static_cast<uint8_t>(expected_hi | (q2_value << ((bit - 4) * 2)));
+      }
+    }
+
+    if (bytes[src * 2] != expected_lo || bytes[src * 2 + 1] != expected_hi) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool IsPackedQ2ZeroPointTwo(const Graph& graph,
+                            const ONNX_NAMESPACE::TensorProto& zp_tp,
+                            int64_t rows,
+                            int64_t blocks_per_row) {
+  if (zp_tp.data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+      rows <= 0 ||
+      blocks_per_row <= 0) {
+    return false;
+  }
+
+  const int64_t bytes_per_row = (blocks_per_row + 3) / 4;
+  int64_t zp_element_count = 1;
+  for (const auto dim : zp_tp.dims()) {
+    if (dim <= 0) {
+      return false;
+    }
+    zp_element_count = SafeInt<int64_t>(zp_element_count) * dim;
+  }
+
+  if (SafeInt<int64_t>(rows) * bytes_per_row != zp_element_count) {
+    return false;
+  }
+
+  Initializer zp{graph, zp_tp, graph.ModelPath()};
+  const auto bytes = zp.DataAsByteSpan();
+  if (bytes.size() != static_cast<size_t>(SafeInt<int64_t>(rows) * bytes_per_row)) {
+    return false;
+  }
+
+  for (int64_t row = 0; row < rows; ++row) {
+    for (int64_t block = 0; block < blocks_per_row; ++block) {
+      const uint8_t packed = bytes[SafeInt<size_t>(row) * bytes_per_row + block / 4];
+      const uint8_t value = static_cast<uint8_t>((packed >> ((block % 4) * 2)) & 0x03);
+      if (value != 2) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+int64_t TensorElementCountFromDims(const ONNX_NAMESPACE::TensorProto& tp) {
+  int64_t count = 1;
+  for (const auto dim : tp.dims()) {
+    if (dim <= 0) {
+      return -1;
+    }
+    count = SafeInt<int64_t>(count) * dim;
+  }
+  return count;
+}
+
 // ---------------------------------------------------------------------------
 // Shared Gemm validation (alpha=1, beta=1, transA=0, transB=0, bias 1-D [N])
 // ---------------------------------------------------------------------------
@@ -445,6 +573,236 @@ std::vector<DirectDQMatch> CollectDirectDQMatches(
   }
 
   return direct_matches;
+}
+
+// ---------------------------------------------------------------------------
+// Bonsai q1 matching: Cast(uint8 q1 weights) -> Gather(q1-to-q2 LUT) -> Reshape
+//                     -> MatMulNBits(bits=2, zp=2) => MatMulNBits(bits=1)
+// ---------------------------------------------------------------------------
+
+std::vector<Q1UnpackMatch> CollectQ1UnpackMatches(
+    Graph& graph,
+    const std::vector<NodeIndex>& node_topology_list,
+    const logging::Logger& logger) {
+  std::vector<Q1UnpackMatch> matches;
+
+  for (auto node_index : node_topology_list) {
+    auto* node = graph.GetNode(node_index);
+    if (!node) continue;
+    if (node->OpType() != "MatMulNBits" || node->Domain() != kMSDomain) continue;
+
+    const auto bits = GetIntAttribute(*node, "bits");
+    const auto block_size = GetIntAttribute(*node, "block_size");
+    const auto K = GetIntAttribute(*node, "K");
+    const auto N = GetIntAttribute(*node, "N");
+    if (!bits || *bits != 2 || !block_size || !K || !N) continue;
+    if (*block_size < 32 || (*block_size % 32) != 0 || *K <= 0 || *N <= 0) continue;
+
+    const int64_t blocks_per_col = (*K + *block_size - 1) / *block_size;
+    const int64_t q1_blob_size = *block_size / 8;
+    const int64_t q2_blob_size = *block_size / 4;
+
+    const auto& inputs = node->InputDefs();
+    if (inputs.size() < 4 ||
+        !inputs[0] || !inputs[0]->Exists() ||
+        !inputs[1] || !inputs[1]->Exists() ||
+        !inputs[2] || !inputs[2]->Exists() ||
+        !inputs[3] || !inputs[3]->Exists()) {
+      continue;
+    }
+
+    if (inputs.size() > 4 && inputs[4] && inputs[4]->Exists()) {
+      continue;
+    }
+
+    const Node* reshape_node = graph.GetProducerNode(inputs[1]->Name());
+    if (!reshape_node || reshape_node->OpType() != "Reshape" || reshape_node->GetOutputEdgesCount() != 1) {
+      continue;
+    }
+
+    const auto& reshape_inputs = reshape_node->InputDefs();
+    if (reshape_inputs.size() < 2 ||
+        !reshape_inputs[0] || !reshape_inputs[0]->Exists() ||
+        !reshape_inputs[1] || !reshape_inputs[1]->Exists()) {
+      continue;
+    }
+
+    const Node* gather_node = graph.GetProducerNode(reshape_inputs[0]->Name());
+    if (!gather_node || gather_node->OpType() != "Gather" || gather_node->GetOutputEdgesCount() != 1) {
+      continue;
+    }
+
+    const auto& gather_inputs = gather_node->InputDefs();
+    if (gather_inputs.size() < 2 ||
+        !gather_inputs[0] || !gather_inputs[0]->Exists() ||
+        !gather_inputs[1] || !gather_inputs[1]->Exists()) {
+      continue;
+    }
+
+    const auto* lut_tp = graph.GetConstantInitializer(gather_inputs[0]->Name(), true);
+    if (!lut_tp || !IsExpectedQ1ToQ2Lut(graph, *lut_tp)) {
+      continue;
+    }
+
+    const Node* cast_node = graph.GetProducerNode(gather_inputs[1]->Name());
+    if (!cast_node || cast_node->OpType() != "Cast" || cast_node->GetOutputEdgesCount() != 1) {
+      continue;
+    }
+    const auto cast_to = GetIntAttribute(*cast_node, "to");
+    if (!cast_to || *cast_to != ONNX_NAMESPACE::TensorProto_DataType_INT32) {
+      continue;
+    }
+
+    const auto& cast_inputs = cast_node->InputDefs();
+    if (cast_inputs.empty() || !cast_inputs[0] || !cast_inputs[0]->Exists()) {
+      continue;
+    }
+
+    const ONNX_NAMESPACE::TensorProto* weight_tp = nullptr;
+    if (!graph.GetInitializedTensor(cast_inputs[0]->Name(), weight_tp) || !weight_tp ||
+        weight_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8) {
+      continue;
+    }
+
+    const int64_t expected_q1_bytes = SafeInt<int64_t>(*N) * blocks_per_col * q1_blob_size;
+    if (TensorElementCountFromDims(*weight_tp) != expected_q1_bytes) {
+      continue;
+    }
+
+    if (!(weight_tp->dims_size() == 3 &&
+          weight_tp->dims(0) == *N &&
+          weight_tp->dims(1) == blocks_per_col &&
+          weight_tp->dims(2) == q1_blob_size) &&
+        !(weight_tp->dims_size() == 2 &&
+          weight_tp->dims(0) == *N &&
+          weight_tp->dims(1) == blocks_per_col * q1_blob_size)) {
+      continue;
+    }
+
+    const auto* reshape_shape_tp = graph.GetConstantInitializer(reshape_inputs[1]->Name(), true);
+    if (!reshape_shape_tp) {
+      continue;
+    }
+
+    const auto reshape_shape = ReadIntInitializer(graph, *reshape_shape_tp);
+    if (!reshape_shape || reshape_shape->size() != 3 ||
+        (*reshape_shape)[0] != *N ||
+        (*reshape_shape)[1] != blocks_per_col ||
+        (*reshape_shape)[2] != q2_blob_size) {
+      continue;
+    }
+
+    const auto* scale_tp = graph.GetConstantInitializer(inputs[2]->Name(), true);
+    if (!scale_tp || TensorElementCountFromDims(*scale_tp) != SafeInt<int64_t>(*N) * blocks_per_col) {
+      continue;
+    }
+
+    const auto* zp_tp = graph.GetConstantInitializer(inputs[3]->Name(), true);
+    if (!zp_tp || !IsPackedQ2ZeroPointTwo(graph, *zp_tp, *N, blocks_per_col)) {
+      continue;
+    }
+
+    LOGS(logger, INFO) << "DQMatMulNBitsFusion: matched Bonsai q1 unpack pattern at MatMulNBits node '"
+                       << node->Name() << "' (K=" << *K << ", N=" << *N
+                       << ", block_size=" << *block_size << ")";
+
+    matches.push_back({node->Index(), reshape_node->Index(), gather_node->Index(), cast_node->Index()});
+  }
+
+  return matches;
+}
+
+void ApplyQ1UnpackFusions(
+    Graph& graph,
+    const std::vector<Q1UnpackMatch>& matches,
+    bool& modified,
+    const logging::Logger& logger) {
+  for (const auto& match : matches) {
+    const Node* mnb_node = graph.GetNode(match.matmul_idx);
+    const Node* reshape_node = graph.GetNode(match.reshape_idx);
+    const Node* gather_node = graph.GetNode(match.gather_idx);
+    const Node* cast_node = graph.GetNode(match.cast_idx);
+    if (!mnb_node || !reshape_node || !gather_node || !cast_node) {
+      continue;
+    }
+
+    const auto block_size = GetIntAttribute(*mnb_node, "block_size");
+    const auto K = GetIntAttribute(*mnb_node, "K");
+    const auto N = GetIntAttribute(*mnb_node, "N");
+    if (!block_size || !K || !N) {
+      continue;
+    }
+
+    const int64_t blocks_per_col = (*K + *block_size - 1) / *block_size;
+    const int64_t q1_blob_size = *block_size / 8;
+
+    const auto& mnb_inputs_old = mnb_node->InputDefs();
+    const auto& cast_inputs = cast_node->InputDefs();
+    if (mnb_inputs_old.size() < 4 || cast_inputs.empty()) {
+      continue;
+    }
+
+    const ONNX_NAMESPACE::TensorProto* weight_tp = nullptr;
+    if (!graph.GetInitializedTensor(cast_inputs[0]->Name(), weight_tp) || !weight_tp) {
+      continue;
+    }
+
+    ONNX_NAMESPACE::TensorProto q1_weight_tp = *weight_tp;
+    q1_weight_tp.set_name(graph.GenerateNodeArgName(weight_tp->name() + "_matmulnbits_q1"));
+    q1_weight_tp.clear_dims();
+    q1_weight_tp.add_dims(*N);
+    q1_weight_tp.add_dims(blocks_per_col);
+    q1_weight_tp.add_dims(q1_blob_size);
+    NodeArg& q1_weight_arg = graph_utils::AddInitializer(graph, q1_weight_tp);
+
+    std::vector<NodeArg*> mnb_inputs;
+    mnb_inputs.push_back(const_cast<NodeArg*>(mnb_inputs_old[0]));
+    mnb_inputs.push_back(&q1_weight_arg);
+    mnb_inputs.push_back(const_cast<NodeArg*>(mnb_inputs_old[2]));
+
+    if (mnb_inputs_old.size() > 5 && mnb_inputs_old[5] && mnb_inputs_old[5]->Exists()) {
+      NodeArg& empty_arg = graph.GetOrCreateNodeArg("", nullptr);
+      mnb_inputs.push_back(&empty_arg);
+      mnb_inputs.push_back(&empty_arg);
+      mnb_inputs.push_back(const_cast<NodeArg*>(mnb_inputs_old[5]));
+    }
+
+    std::vector<NodeArg*> mnb_outputs;
+    for (const auto* output : mnb_node->OutputDefs()) {
+      mnb_outputs.push_back(const_cast<NodeArg*>(output));
+    }
+
+    NodeAttributes q1_attrs = mnb_node->GetAttributes();
+    utils::SetNodeAttribute(utils::MakeAttribute("bits", static_cast<int64_t>(1)), q1_attrs);
+    const std::string original_node_name = mnb_node->Name();
+
+    auto& q1_node = graph.AddNode(
+        graph.GenerateNodeName("Q1FusedMatMulNBits"),
+        "MatMulNBits",
+        "Fused from Bonsai q1 unpack LUT",
+        mnb_inputs,
+        mnb_outputs,
+        *mnb_node,
+        &q1_attrs,
+        kMSDomain);
+    q1_node.SetExecutionProviderType(mnb_node->GetExecutionProviderType());
+
+    graph_utils::RemoveNodeOutputEdges(graph, *graph.GetNode(match.matmul_idx));
+    graph.RemoveNode(match.matmul_idx);
+
+    graph_utils::RemoveNodeOutputEdges(graph, *graph.GetNode(match.reshape_idx));
+    graph.RemoveNode(match.reshape_idx);
+
+    graph_utils::RemoveNodeOutputEdges(graph, *graph.GetNode(match.gather_idx));
+    graph.RemoveNode(match.gather_idx);
+
+    graph_utils::RemoveNodeOutputEdges(graph, *graph.GetNode(match.cast_idx));
+    graph.RemoveNode(match.cast_idx);
+
+    LOGS(logger, INFO) << "DQMatMulNBitsFusion: fused Bonsai q1 unpack LUT -> MatMulNBits(bits=1) at node '"
+                       << original_node_name << "'";
+    modified = true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -809,9 +1167,13 @@ void ApplyDirectDQFusions(
 
 DQMatMulNBitsFusion::DQMatMulNBitsFusion(
     int64_t accuracy_level,
-    const InlinedHashSet<std::string_view>& compatible_eps)
+    const InlinedHashSet<std::string_view>& compatible_eps,
+    bool enable_q1_unpack_fusion,
+    bool enable_dq_fusions)
     : GraphTransformer("DQMatMulNBitsFusion", compatible_eps),
-      accuracy_level_(accuracy_level) {
+      accuracy_level_(accuracy_level),
+      enable_q1_unpack_fusion_(enable_q1_unpack_fusion),
+      enable_dq_fusions_(enable_dq_fusions) {
   ORT_ENFORCE(accuracy_level_ >= 0 && accuracy_level_ <= 4,
               "MatMulNBits accuracy level must be between 0 and 4");
 }
@@ -825,6 +1187,15 @@ Status DQMatMulNBitsFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     auto* node = graph.GetNode(node_index);
     if (!node) continue;
     ORT_RETURN_IF_ERROR(Recurse(*node, modified, graph_level, logger));
+  }
+
+  if (enable_q1_unpack_fusion_) {
+    auto q1_matches = CollectQ1UnpackMatches(graph, node_topology_list, logger);
+    ApplyQ1UnpackFusions(graph, q1_matches, modified, logger);
+  }
+
+  if (!enable_dq_fusions_) {
+    return Status::OK();
   }
 
   auto matches = CollectReshapeTransposeMatches(graph, node_topology_list, logger);

@@ -25,13 +25,17 @@ class DQMatMulNBitsFusion : public GraphTransformer {
  public:
   explicit DQMatMulNBitsFusion(
       int64_t accuracy_level = 4,
-      const InlinedHashSet<std::string_view>& compatible_eps = {});
+      const InlinedHashSet<std::string_view>& compatible_eps = {},
+      bool enable_q1_unpack_fusion = false,
+      bool enable_dq_fusions = true);
 
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level,
                    const logging::Logger& logger) const override;
 
   int64_t accuracy_level_;
+  bool enable_q1_unpack_fusion_;
+  bool enable_dq_fusions_;
 };
 
 }  // namespace onnxruntime

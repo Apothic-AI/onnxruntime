@@ -469,6 +469,11 @@ static const char* const kOrtSessionOptionsQDQMatMulNBitsBlockSize = "session.qd
 // This is typically set automatically by InferenceSession when the NvTensorRTRTX EP is registered.
 static const char* const kOrtSessionOptionsEnableDQMatMulNBitsFusion = "session.enable_dq_matmulnbits_fusion";
 
+// Enable the Bonsai q1 unpack -> MatMulNBits(bits=1) fusion graph transformer.
+// "0": disabled (default). "1": enabled.
+// This is intended for EPs with native MatMulNBits bits=1 support.
+static const char* const kOrtSessionOptionsEnableQ1MatMulNBitsFusion = "session.enable_q1_matmulnbits_fusion";
+
 // THIS OPTION IS NOT A REGULAR SESSION OPTION SINCE IT CAN BE MODIFIED AT ANY TIME
 // Meant to be used with SetEpDynamicOptions
 // Specify the type of workload for this session.

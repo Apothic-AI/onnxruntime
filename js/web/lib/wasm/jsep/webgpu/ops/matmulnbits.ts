@@ -16,7 +16,6 @@ import {
   tensorTypeToWsglStorageType,
 } from './common';
 
-//  TODO support quantization bits not equal to 4
 export interface MatMulNBitsAttributes extends AttributeWithCacheKey {
   k: number;
   n: number;
@@ -28,6 +27,15 @@ export interface MatMulNBitsAttributes extends AttributeWithCacheKey {
 const validateInputs = (inputs: readonly TensorView[], attributes: MatMulNBitsAttributes): void => {
   if (inputs.length < 3 || inputs.length > 4) {
     throw new Error('MatMulNBits requires 3 or 4 inputs');
+  }
+  if (attributes.bits !== 1 && attributes.bits !== 2 && attributes.bits !== 4) {
+    throw new Error('MatMulNBits only supports 1, 2 or 4 bits');
+  }
+  if (attributes.bits === 1 && inputs.length === 4) {
+    throw new Error('1-bit MatMulNBits uses binary-sign weights and does not support zero points');
+  }
+  if (attributes.bits === 1 && attributes.blockSize % 32 !== 0) {
+    throw new Error('1-bit MatMulNBits requires blockSize to be a multiple of 32');
   }
   const a = inputs[0];
   const aRank = a.dims.length;
@@ -51,8 +59,7 @@ const validateInputs = (inputs: readonly TensorView[], attributes: MatMulNBitsAt
 
     // This assumes zero points are packed.
     // Unpack format (zero point has same data type and shape as scale) is not supported by webgpu.
-    const expectedZeroPointsSize =
-      attributes.n * (attributes.bits === 8 ? nBlocksPerCol : Math.floor((nBlocksPerCol * attributes.bits + 7) / 8));
+    const expectedZeroPointsSize = attributes.n * Math.floor((nBlocksPerCol * attributes.bits + 7) / 8);
     if (ShapeUtil.size(zeroPointsShape) !== expectedZeroPointsSize) {
       throw new Error('zeroPoints input size error.');
     }
@@ -124,8 +131,8 @@ export const createMatMulNBitsProgramInfo = (
     })();
 
     // Number of quantized values per u32 word and passes needed (each pass extracts 8 values).
-    const valuesPerWord = Math.floor(32 / attributes.bits); // Q4=8, Q2=16
-    const passesPerWord = Math.floor(valuesPerWord / 8); // Q4=1, Q2=2
+    const valuesPerWord = Math.floor(32 / attributes.bits); // Q4=8, Q2=16, Q1=32
+    const passesPerWord = Math.floor(valuesPerWord / 8); // Q4=1, Q2=2, Q1=4
 
     const processOneWord = (): string => {
       let calcStr = '';
@@ -136,7 +143,7 @@ export const createMatMulNBitsProgramInfo = (
         const upperShift = lowerShift + attributes.bits;
         calcStr += `
           // reuse a data (pass ${pass})
-            var input_offset${pass > 0 ? pass : ''} = ${pass === 0 ? a.indicesToOffset(`${a.type.indices}(batch, row, word_offset)`) : `input_offset`};
+            var input_offset${pass > 0 ? pass : ''} = ${a.indicesToOffset(`${a.type.indices}(batch, row, word_offset)`)} + ${pass * (8 / aComponents)}u;
             var a_data${pass > 0 ? pass : ''}: ${qDqDataType};
             for (var j${pass > 0 ? pass : ''}: u32 = 0; j${pass > 0 ? pass : ''} < ${8 / aComponents}; j${pass > 0 ? pass : ''}++) {
               a_data${pass > 0 ? pass : ''}[j${pass > 0 ? pass : ''}] = ${a.getByOffset(`input_offset${pass > 0 ? pass : ''}`)};
@@ -147,23 +154,44 @@ export const createMatMulNBitsProgramInfo = (
           calcStr += `
             b_value = ${bComponents === 1 ? `b${c}_data` : `b${c}_data[i]`};
             ${
-              attributes.bits === 2
+              attributes.bits === 1
                 ? `{
+              let q1_bits = (b_value >> ${pass * 8}u) & 0xFFu;
+              b_quantized_values = ${qDqDataType}(${Array.from(
+                { length: 8 },
+                (_, i) => `select(${dataType}(-1.0), ${dataType}(1.0), ((q1_bits >> ${i}u) & 1u) != 0u)`,
+              ).join(', ')});
+            }`
+                : attributes.bits === 2
+                  ? `{
               let half_word = b_value >> ${pass * 16}u;
               let byte_lo = half_word & 0xFFu;
               let byte_hi = (half_word >> 8u) & 0xFFu;
               let spread_word = (byte_lo & 0xFu) | ((byte_lo >> 4u) << 8u) | ((byte_hi & 0xFu) << 16u) | ((byte_hi >> 4u) << 24u);
               b_value_lower = unpack4xU8(spread_word & b_mask);
               b_value_upper = unpack4xU8((spread_word >> 2u) & b_mask);
+              b_quantized_values = ${qDqDataType}(${Array.from(
+                { length: 4 },
+                (_, i) => `${dataType}(b_value_lower[${i}]), ${dataType}(b_value_upper[${i}])`,
+              ).join(', ')});
             }`
-                : `b_value_lower = unpack4xU8((b_value >> ${lowerShift}u) & b_mask);
-            b_value_upper = unpack4xU8((b_value >> ${upperShift}u) & b_mask);`
-            }
+                  : `b_value_lower = unpack4xU8((b_value >> ${lowerShift}u) & b_mask);
+            b_value_upper = unpack4xU8((b_value >> ${upperShift}u) & b_mask);
             b_quantized_values = ${qDqDataType}(${Array.from(
               { length: 4 },
               (_, i) => `${dataType}(b_value_lower[${i}]), ${dataType}(b_value_upper[${i}])`,
-            ).join(', ')});
+              ).join(', ')});`
+            }
             b_dequantized_values = ${(() => {
+              if (attributes.bits === 1) {
+                if (aComponents === 1) {
+                  return `${qDqDataType}(${Array.from(
+                    { length: 8 },
+                    (_, i) => `b_quantized_values[${i}] * scale${c}`,
+                  ).join(', ')});`;
+                }
+                return `b_quantized_values * scale${c};`;
+              }
               if (aComponents === 1) {
                 return `${qDqDataType}(${Array.from(
                   { length: 8 },
@@ -487,6 +515,7 @@ export const createMatMulNBitsBlockSize32ProgramInfo = (
 export const matMulNBits = (context: ComputeContext, attributes: MatMulNBitsAttributes): void => {
   validateInputs(context.inputs, attributes);
   if (
+    attributes.bits !== 1 &&
     attributes.blockSize === 32 &&
     context.adapterInfo.isVendor('intel') &&
     context.adapterInfo.isArchitecture('gen-12lp')
