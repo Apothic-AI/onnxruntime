@@ -84,6 +84,55 @@ static void RunGQASeqlensKTest(
   tester.Run(expect, expected_message, {}, nullptr, &execution_providers);
 }
 
+static void RunGQASeqlensKColumnVectorTest(
+    const std::vector<int32_t>& seqlens_k_data,
+    int32_t total_seq_len,
+    int batch_size,
+    int sequence_length,
+    OpTester::ExpectResult expect,
+    const std::string& expected_message) {
+  constexpr int num_heads = 1;
+  constexpr int kv_num_heads = 1;
+  constexpr int head_size = 8;
+  constexpr int hidden_size = num_heads * head_size;
+  constexpr int kv_hidden_size = kv_num_heads * head_size;
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", static_cast<int64_t>(num_heads));
+  tester.AddAttribute<int64_t>("kv_num_heads", static_cast<int64_t>(kv_num_heads));
+
+  tester.AddInput<float>("query", {batch_size, sequence_length, hidden_size},
+                         std::vector<float>(batch_size * sequence_length * hidden_size, 1.0f));
+  tester.AddInput<float>("key", {batch_size, sequence_length, kv_hidden_size},
+                         std::vector<float>(batch_size * sequence_length * kv_hidden_size, 1.0f));
+  tester.AddInput<float>("value", {batch_size, sequence_length, kv_hidden_size},
+                         std::vector<float>(batch_size * sequence_length * kv_hidden_size, 1.0f));
+  tester.AddOptionalInputEdge<float>();  // past_key
+  tester.AddOptionalInputEdge<float>();  // past_value
+  tester.AddInput<int32_t>("seqlens_k", {batch_size, 1}, seqlens_k_data);
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {total_seq_len});
+  tester.AddOptionalInputEdge<float>();    // cos_cache
+  tester.AddOptionalInputEdge<float>();    // sin_cache
+  tester.AddOptionalInputEdge<int64_t>();  // position_ids
+  tester.AddOptionalInputEdge<float>();    // attention_bias
+  tester.AddOptionalInputEdge<float>();    // head_sink
+
+  tester.AddOutput<float>("output", {batch_size, sequence_length, hidden_size},
+                          std::vector<float>(batch_size * sequence_length * hidden_size, 0.0f));
+  tester.AddOutput<float>("present_key", {batch_size, kv_num_heads, total_seq_len, head_size},
+                          std::vector<float>(batch_size * kv_num_heads * total_seq_len * head_size, 0.0f));
+  tester.AddOutput<float>("present_value", {batch_size, kv_num_heads, total_seq_len, head_size},
+                          std::vector<float>(batch_size * kv_num_heads * total_seq_len * head_size, 0.0f));
+
+  if (expect == OpTester::ExpectResult::kExpectSuccess) {
+    tester.SetOutputTolerance(1e6f);
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(expect, expected_message, {}, nullptr, &execution_providers);
+}
+
 // Regression: negative seqlens_k wraps to huge size_t, causing GEMM OOB.
 TEST(GroupQueryAttentionTest, NegativeSeqlensK_OOB) {
   RunGQASeqlensKTest(
@@ -124,6 +173,26 @@ TEST(GroupQueryAttentionTest, BoundaryValidSeqlensK) {
       /*seqlens_k_data=*/{0},
       /*total_seq_len=*/1,
       /*batch_size=*/1,
+      /*sequence_length=*/1,
+      OpTester::ExpectResult::kExpectSuccess,
+      "");
+}
+
+TEST(GroupQueryAttentionTest, BoundaryValidSeqlensKColumnVector) {
+  RunGQASeqlensKColumnVectorTest(
+      /*seqlens_k_data=*/{0},
+      /*total_seq_len=*/1,
+      /*batch_size=*/1,
+      /*sequence_length=*/1,
+      OpTester::ExpectResult::kExpectSuccess,
+      "");
+}
+
+TEST(GroupQueryAttentionTest, MultiBatchValidSeqlensKColumnVector) {
+  RunGQASeqlensKColumnVectorTest(
+      /*seqlens_k_data=*/{0, 0},
+      /*total_seq_len=*/1,
+      /*batch_size=*/2,
       /*sequence_length=*/1,
       OpTester::ExpectResult::kExpectSuccess,
       "");
@@ -231,8 +300,8 @@ TEST(GroupQueryAttentionTest, TotalSeqLenNegative) {
       "total_sequence_length must be positive");
 }
 
-// Shape validation: seqlens_k with wrong rank (2D instead of 1D) must be rejected.
-TEST(GroupQueryAttentionTest, SeqlensKWrongRank) {
+// Shape validation: seqlens_k with a non-singleton 2D second dimension must be rejected.
+TEST(GroupQueryAttentionTest, SeqlensKWrongColumnWidth) {
   constexpr int num_heads = 1;
   constexpr int kv_num_heads = 1;
   constexpr int head_size = 8;
@@ -248,8 +317,7 @@ TEST(GroupQueryAttentionTest, SeqlensKWrongRank) {
   tester.AddInput<float>("value", {1, 1, kv_hidden_size}, std::vector<float>(kv_hidden_size, 1.0f));
   tester.AddOptionalInputEdge<float>();  // past_key
   tester.AddOptionalInputEdge<float>();  // past_value
-  // 2D shape {1, 1} instead of {1}
-  tester.AddInput<int32_t>("seqlens_k", {1, 1}, {0});
+  tester.AddInput<int32_t>("seqlens_k", {1, 2}, {0, 0});
   tester.AddInput<int32_t>("total_sequence_length", {1}, {1});
   tester.AddOptionalInputEdge<float>();    // cos_cache
   tester.AddOptionalInputEdge<float>();    // sin_cache
@@ -265,7 +333,7 @@ TEST(GroupQueryAttentionTest, SeqlensKWrongRank) {
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCpuExecutionProvider());
-  tester.Run(OpTester::ExpectResult::kExpectFailure, "seqlens_k must be shape (batch_size)",
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "seqlens_k must be shape (batch_size) or (batch_size, 1)",
              {}, nullptr, &execution_providers);
 }
 
@@ -303,7 +371,7 @@ TEST(GroupQueryAttentionTest, SeqlensKWrongLength) {
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCpuExecutionProvider());
-  tester.Run(OpTester::ExpectResult::kExpectFailure, "seqlens_k must be shape (batch_size)",
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "seqlens_k must be shape (batch_size) or (batch_size, 1)",
              {}, nullptr, &execution_providers);
 }
 

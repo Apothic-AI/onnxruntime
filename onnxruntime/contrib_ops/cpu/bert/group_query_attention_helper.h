@@ -262,9 +262,12 @@ Status CheckInputs(const T* query,
   }
 
   const auto& seqlens_k_dim = seqlens_k->Shape().GetDims();
-  if (seqlens_k_dim.size() != 1 || seqlens_k_dim[0] != batch_size) {
+  const bool is_seqlens_k_vector = seqlens_k_dim.size() == 1 && seqlens_k_dim[0] == batch_size;
+  const bool is_seqlens_k_column_vector =
+      seqlens_k_dim.size() == 2 && seqlens_k_dim[0] == batch_size && seqlens_k_dim[1] == 1;
+  if (!is_seqlens_k_vector && !is_seqlens_k_column_vector) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "seqlens_k must be shape (batch_size).");
+                           "seqlens_k must be shape (batch_size) or (batch_size, 1).");
   }
 
   if (!onnxruntime::IsScalarOr1ElementVector(total_seqlen)) {

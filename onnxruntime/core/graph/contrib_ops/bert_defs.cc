@@ -1279,7 +1279,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                OpSchema::Optional)
         .Input(5,
                "seqlens_k",
-               "1D Tensor of shape (batch_size). Equivalent to (total_sequence_lengths - 1).",
+               "1D tensor of shape (batch_size) or 2D column tensor of shape (batch_size, 1). Equivalent to "
+               "(total_sequence_lengths - 1).",
                "M")
         .Input(6,
                "total_sequence_length",
