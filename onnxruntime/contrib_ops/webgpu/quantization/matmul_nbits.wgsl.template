@@ -112,26 +112,26 @@ $MAIN {
         var sum = output_element_t(0);
         var a_offset = idx * (32 / component_a) * component_b;
 #if component_b == 1
-        for (var pass = 0u; pass < 8u; pass++) {
-            let b_data = mm_q1_sign4(b_value, pass * 4u) * scale_b;
+        for (var q1_pass = 0u; q1_pass < 8u; q1_pass++) {
+            let b_data = mm_q1_sign4(b_value, q1_pass * 4u) * scale_b;
 #if component_a == 1
-            sum += dot(vec4<output_element_t>(tile_A[a_offset + pass * 4u], tile_A[a_offset + pass * 4u + 1u], tile_A[a_offset + pass * 4u + 2u], tile_A[a_offset + pass * 4u + 3u]), b_data);
+            sum += dot(vec4<output_element_t>(tile_A[a_offset + q1_pass * 4u], tile_A[a_offset + q1_pass * 4u + 1u], tile_A[a_offset + q1_pass * 4u + 2u], tile_A[a_offset + q1_pass * 4u + 3u]), b_data);
 #elif component_a == 2
-            sum += dot(vec4<output_element_t>(tile_A[a_offset + pass * 2u], tile_A[a_offset + pass * 2u + 1u]), b_data);
+            sum += dot(vec4<output_element_t>(tile_A[a_offset + q1_pass * 2u], tile_A[a_offset + q1_pass * 2u + 1u]), b_data);
 #elif component_a == 4
-            sum += dot(tile_A[a_offset + pass], b_data);
+            sum += dot(tile_A[a_offset + q1_pass], b_data);
 #endif
         }
 #else
         for (var i = 0u; i < component_b; i++) {
-            for (var pass = 0u; pass < 8u; pass++) {
-                let b_data = mm_q1_sign4(b_value[i], pass * 4u) * scale_b;
+            for (var q1_pass = 0u; q1_pass < 8u; q1_pass++) {
+                let b_data = mm_q1_sign4(b_value[i], q1_pass * 4u) * scale_b;
 #if component_a == 1
-                sum += dot(vec4<output_element_t>(tile_A[a_offset + pass * 4u], tile_A[a_offset + pass * 4u + 1u], tile_A[a_offset + pass * 4u + 2u], tile_A[a_offset + pass * 4u + 3u]), b_data);
+                sum += dot(vec4<output_element_t>(tile_A[a_offset + q1_pass * 4u], tile_A[a_offset + q1_pass * 4u + 1u], tile_A[a_offset + q1_pass * 4u + 2u], tile_A[a_offset + q1_pass * 4u + 3u]), b_data);
 #elif component_a == 2
-                sum += dot(vec4<output_element_t>(tile_A[a_offset + pass * 2u], tile_A[a_offset + pass * 2u + 1u]), b_data);
+                sum += dot(vec4<output_element_t>(tile_A[a_offset + q1_pass * 2u], tile_A[a_offset + q1_pass * 2u + 1u]), b_data);
 #elif component_a == 4
-                sum += dot(tile_A[a_offset + pass], b_data);
+                sum += dot(tile_A[a_offset + q1_pass], b_data);
 #endif
             }
             a_offset += 32 / component_a;
